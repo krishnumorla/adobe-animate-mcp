@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <ExtensionManifest
   Version="11.0"
-  ExtensionBundleId="com.adobe.animatemcp.bridge"
-  ExtensionBundleVersion="1.0.0"
+  ExtensionBundleId="com.krishnumorla.animatemcp.bridge"
+  ExtensionBundleVersion="1.1.0"
   ExtensionBundleName="Adobe Animate MCP Bridge"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:noNamespaceSchemaLocation="ExtensionManifest-v11.xsd">
   <ExtensionList>
-    <Extension Id="com.adobe.animatemcp.bridge.panel" Version="1.0.0" />
+    <Extension Id="com.krishnumorla.animatemcp.bridge.panel" Version="1.1.0" />
   </ExtensionList>
   <ExecutionEnvironment>
     <HostList>
@@ -21,7 +21,7 @@
     </RequiredRuntimeList>
   </ExecutionEnvironment>
   <DispatchInfoList>
-    <Extension Id="com.adobe.animatemcp.bridge.panel">
+    <Extension Id="com.krishnumorla.animatemcp.bridge.panel">
       <DispatchInfo>
         <Resources>
           <MainPath>./client/index.html</MainPath>

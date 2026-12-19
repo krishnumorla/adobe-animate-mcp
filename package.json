@@ -1,20 +1,19 @@
 {
   "name": "adobe-animate-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MCP server for Adobe Animate via CEP panel and JSFL bridge",
   "main": "build/index.js",
   "type": "module",
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=build/index.js --packages=external && copyfiles -u 2 \"src/cep/**/*\" \"build/extension/com.adobe.animatemcp.bridge\" && node scripts/copy-cep-debug.mjs && copyfiles -u 1 \"src/host/**/*\" \"build/extension/com.adobe.animatemcp.bridge\"",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=build/index.js --packages=external && copyfiles -u 2 \"src/cep/**/*\" \"build/extension/com.krishnumorla.animatemcp.bridge\" && node scripts/copy-cep-debug.mjs && copyfiles -u 1 \"src/host/**/*\" \"build/extension/com.krishnumorla.animatemcp.bridge\"",
     "start": "node build/index.js",
-    "test": "node --import tsx/esm --test tests/protocol.test.ts",
+    "test": "node --import tsx/esm --test tests/protocol.test.ts tests/bridge.test.ts tests/panel.test.ts",
     "install-extension": "node install-extension.js",
     "typecheck": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=build/.typecheck-bundle.js --packages=external --log-limit=0",
     "typecheck:tsc": "node --max-old-space-size=8192 ./node_modules/typescript/lib/tsc.js --noEmit"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.28.0",
-    "node-fetch": "^3.3.2",
     "zod": "^3.22.2"
   },
   "devDependencies": {

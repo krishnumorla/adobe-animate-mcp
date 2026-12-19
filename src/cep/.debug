@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <ExtensionList>
-  <Extension Id="com.adobe.animatemcp.bridge.panel">
+  <Extension Id="com.krishnumorla.animatemcp.bridge.panel">
     <HostList>
       <Host Name="FLPR" Port="8708" />
     </HostList>

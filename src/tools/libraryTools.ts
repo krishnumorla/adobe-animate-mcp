@@ -1,106 +1,92 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
-import { enqueueAndAwaitResult } from "../bridge/protocol.js";
-import { DocumentNameOpt, LayerTarget, LibraryPathString, SceneIndexOneBased } from "../schemas/common.js";
-
-import { jsonText } from "./toolUtils.js";
+import {
+  LibraryPathString,
+  SymbolType,
+  documentName,
+  frameNumber,
+  layerTargetDefault1,
+  sceneIndex
+} from "../schemas/common.js";
+import { registerBridgeTool } from "./toolUtils.js";
 
 export function registerLibraryTools(server: McpServer): void {
-  server.tool(
-    "animate_list_library_items",
-    "Enumerate library items optionally filtered by folder.",
-    (
-      DocumentNameOpt.merge(
-        z.object({
-          folderOnly: z.boolean().optional(),
-          recursive: z.boolean().optional()
-        })
-      )
-    ).shape,
-    async (args) =>
-      jsonText(await enqueueAndAwaitResult("animate_list_library_items", args as Record<string, unknown>))
-  );
+  registerBridgeTool(server, "animate_list_library_items", {
+    kind: "read",
+    description: "List library items (full path and type), optionally inside one folder.",
+    inputSchema: {
+      ...documentName,
+      folderPath: z.string().optional().describe('Only items inside this folder, e.g. "characters"'),
+      recursive: z.boolean().optional().describe("Include sub-folders (default true)"),
+      foldersOnly: z.boolean().optional().describe("Only return folders")
+    }
+  });
 
-  server.tool(
-    "animate_create_symbol_from_selection",
-    "Convert current selection to a new library symbol.",
-    (
-      DocumentNameOpt.merge(
-        z.object({
-          name: z.string().min(1),
-          registrationPoint: z.enum(["TOP_LEFT", "CENTER"]).optional(),
-          symbolType: z.enum(["movie clip", "graphic", "button"])
-        })
-      )
-    ).shape,
-    async (args) =>
-      jsonText(
-        await enqueueAndAwaitResult("animate_create_symbol_from_selection", args as Record<string, unknown>)
-      )
-  );
+  registerBridgeTool(server, "animate_create_symbol_from_selection", {
+    kind: "write",
+    description: "Convert the current Stage selection into a new library symbol (select with animate_select_elements first).",
+    inputSchema: {
+      ...documentName,
+      name: z.string().min(1),
+      symbolType: SymbolType,
+      registrationPoint: z
+        .enum([
+          "top left",
+          "top center",
+          "top right",
+          "center left",
+          "center",
+          "center right",
+          "bottom left",
+          "bottom center",
+          "bottom right"
+        ])
+        .optional()
+        .describe("Default center")
+    }
+  });
 
-  server.tool(
-    "animate_create_empty_symbol",
-    "Create an empty MovieClip/Button/Graphic in the Library.",
-    (
-      DocumentNameOpt.merge(
-        z.object({
-          name: z.string().min(1),
-          symbolType: z.enum(["movie clip", "graphic", "button"])
-        })
-      )
-    ).shape,
-    async (args) =>
-      jsonText(await enqueueAndAwaitResult("animate_create_empty_symbol", args as Record<string, unknown>))
-  );
+  registerBridgeTool(server, "animate_create_empty_symbol", {
+    kind: "write",
+    description: "Create an empty movie clip, graphic or button in the library (slash path puts it in a folder).",
+    inputSchema: { ...documentName, name: z.string().min(1), symbolType: SymbolType }
+  });
 
-  server.tool(
-    "animate_place_library_item",
-    "Place an existing library asset on the Stage at x,y.",
-    (
-      DocumentNameOpt.merge(SceneIndexOneBased.partial())
-        .merge(LayerTarget)
-        .merge(
-          z.object({
-            libraryPath: LibraryPathString,
-            x: z.number(),
-            y: z.number()
-          })
-        )
-    ).shape,
-    async (args) =>
-      jsonText(await enqueueAndAwaitResult("animate_place_library_item", args as Record<string, unknown>))
-  );
+  registerBridgeTool(server, "animate_place_library_item", {
+    kind: "write",
+    description:
+      "Place a library item centred at x,y on a layer (default 1) and frame (default: playhead). Returns the new elementIndex.",
+    inputSchema: {
+      ...documentName,
+      ...sceneIndex,
+      ...layerTargetDefault1,
+      frameNumber: frameNumber.optional(),
+      libraryPath: LibraryPathString,
+      x: z.number(),
+      y: z.number()
+    }
+  });
 
-  server.tool(
-    "animate_rename_library_item",
-    "Rename a library item referenced by slash path.",
-    (
-      DocumentNameOpt.merge(
-        z.object({
-          libraryPath: LibraryPathString,
-          newName: z.string().min(1)
-        })
-      )
-    ).shape,
-    async (args) =>
-      jsonText(await enqueueAndAwaitResult("animate_rename_library_item", args as Record<string, unknown>))
-  );
+  registerBridgeTool(server, "animate_rename_library_item", {
+    kind: "write",
+    description: "Rename a library item. newName is the plain name; the item stays in its folder.",
+    inputSchema: {
+      ...documentName,
+      libraryPath: LibraryPathString,
+      newName: z.string().min(1).regex(/^[^/]+$/, "newName cannot contain /")
+    }
+  });
 
-  server.tool(
-    "animate_delete_library_item",
-    "Delete a library item by path.",
-    DocumentNameOpt.merge(z.object({ libraryPath: LibraryPathString })).shape,
-    async (args) =>
-      jsonText(await enqueueAndAwaitResult("animate_delete_library_item", args as Record<string, unknown>))
-  );
+  registerBridgeTool(server, "animate_delete_library_item", {
+    kind: "destructive",
+    description: "Delete a library item (or a folder and everything in it). Instances on Stage are removed too.",
+    inputSchema: { ...documentName, libraryPath: LibraryPathString }
+  });
 
-  server.tool(
-    "animate_create_library_folder",
-    "Create folders in Library (slash-separated hierarchy).",
-    DocumentNameOpt.merge(z.object({ folderPath: z.string().min(1).describe('"folder/sub"') })).shape,
-    async (args) =>
-      jsonText(await enqueueAndAwaitResult("animate_create_library_folder", args as Record<string, unknown>))
-  );
+  registerBridgeTool(server, "animate_create_library_folder", {
+    kind: "write",
+    description: 'Create a library folder; nested paths like "folder/sub" create missing parents.',
+    inputSchema: { ...documentName, folderPath: z.string().min(1) }
+  });
 }

@@ -1,68 +1,68 @@
 import { z } from "zod";
 
-export const DocumentNameOpt = z.object({
-  documentName: z.string().optional().describe("Target document base name without path; defaults to active document")
-});
+/**
+ * Shared argument shapes. Every index in the public API is 1-based (scenes, layers, frames)
+ * except elementIndex, which is the 0-based position in a frame's element list
+ * as returned by animate_list_frame_elements.
+ */
 
-export const SceneIndexOneBased = z.object({
+export const documentName = {
+  documentName: z
+    .string()
+    .optional()
+    .describe("Open document name (e.g. \"intro.fla\" or \"intro\"); defaults to the active document")
+};
+
+export const sceneIndex = {
   sceneIndex: z
     .number()
     .int()
     .min(1)
     .optional()
-    .describe("1-based scene index (matches Scenes panel order)")
-});
+    .describe("1-based scene index (Scenes panel order); defaults to the active scene. Switches the active scene.")
+};
 
-export const LayerTarget = z.object({
-  layerIndex: z
-    .number()
-    .int()
-    .min(1)
-    .optional()
-    .describe("1-based layer index inside the active timeline (top = index 1)"),
-  layerName: z.string().optional()
-});
+export const layerTarget = {
+  layerIndex: z.number().int().min(1).optional().describe("1-based layer index, top layer = 1"),
+  layerName: z.string().optional().describe("Layer name (used instead of layerIndex when given)")
+};
 
-export const FrameNumOneBased = z.object({
-  frameNumber: z
-    .number()
-    .int()
-    .min(1)
-    .describe("1-based timeline frame number (UI frame number)")
-});
+export const layerTargetDefault1 = {
+  layerIndex: z.number().int().min(1).optional().describe("1-based layer index, top layer = 1 (default 1)"),
+  layerName: z.string().optional().describe("Layer name (used instead of layerIndex when given)")
+};
 
-export const PointSchema = z.object({
-  x: z.number(),
-  y: z.number()
-});
+export const frameNumber = z.number().int().min(1).describe("1-based frame number as shown on the timeline");
 
-export const BoundsSchema = z.object({
-  left: z.number(),
-  top: z.number(),
-  right: z.number(),
-  bottom: z.number()
-});
+export const elementIndex = z
+  .number()
+  .int()
+  .min(0)
+  .describe("0-based index into the frame's elements, from animate_list_frame_elements");
 
-export const OutputPathOptional = z.object({
-  outputPathPlatform: z
-    .string()
-    .optional()
-    .describe(
-      "Absolute platform path where export output is written; required unless format allows default"
-    ),
-  pngOptions: z
-    .record(z.string(), z.unknown())
-    .optional()
-    .describe("Optional export flags passed to Adobe JSFL export calls when relevant")
-});
+export const PointSchema = z.object({ x: z.number(), y: z.number() });
 
-export const HexColor = z.string().regex(/^#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$/);
+export const BoundsSchema = z
+  .object({
+    left: z.number(),
+    top: z.number(),
+    right: z.number(),
+    bottom: z.number()
+  })
+  .describe("Stage pixels; right > left and bottom > top");
+
+export const HexColor = z.string().regex(/^#[0-9a-fA-F]{6}$/, "Use #RRGGBB");
 
 export const LibraryPathString = z
   .string()
   .min(1)
-  .describe("Library path separated by slashes, e.g. \"folder/subfolder/SymbolName\"");
+  .describe('Library path separated by slashes, e.g. "folder/subfolder/SymbolName"');
 
-export const FileUriOpt = z.object({
-  fileUri: z.string().optional()
-});
+export const AbsolutePath = z
+  .string()
+  .min(1)
+  .refine((p) => p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\"), {
+    message: "Must be an absolute path"
+  });
+
+export const SymbolType = z.enum(["movie clip", "graphic", "button"]);

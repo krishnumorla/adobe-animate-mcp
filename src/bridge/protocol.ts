@@ -20,6 +20,10 @@ export type BridgeCommandEnvelope = {
   command: string;
   args: Record<string, unknown>;
   createdAt: string;
+  /** Epoch ms; the bridge runs the oldest pending command first. */
+  createdAtMs: number;
+  /** Epoch ms after which the bridge must not start this command (the client has stopped waiting). */
+  expiresAtMs: number;
   status: "pending" | "running" | "completed" | "error";
 };
 
@@ -51,7 +55,7 @@ export type BridgeHeartbeatState = {
   animateBridgeVersion?: string;
   animateVersion?: string;
   bridgePanelActive?: boolean;
-  lastCommandExecuted?: string;
+  lastCommandExecuted?: string | null;
   extensionRootHintFromPanel?: string;
   bridgeJsflUriHintFromPanel?: string;
   bridgeJsflPlatformPathHintFromPanel?: string;
@@ -59,180 +63,203 @@ export type BridgeHeartbeatState = {
   notes?: string;
 };
 
-const DEFAULT_RESULT_TIMEOUT_MS = 120_000;
-const DEFAULT_STALE_MS = 60_000;
+export const DEFAULT_RESULT_TIMEOUT_MS = 120_000;
+/** Long-running commands (export, publish) get this much time. */
+export const LONG_RESULT_TIMEOUT_MS = 600_000;
+/** Commands are expired this long before the client gives up, so Animate never starts work nobody is waiting for. */
+const EXPIRY_MARGIN_MS = 3_000;
+/** Result files are kept this long so animate_get_results can still read them. */
+const RESULT_RETENTION_MS = 15 * 60_000;
+/** Leftover non-pending command files (from older bridge versions or crashes) are removed after this. */
+const STALE_COMMAND_MS = 60 * 60_000;
+const STALE_TMP_MS = 10 * 60_000;
+const HEARTBEAT_STALE_MS = 45_000;
 
 function tryReadJsonFile<T>(filePath: string): T | null {
   try {
     if (!fs.existsSync(filePath)) return null;
     const raw = fs.readFileSync(filePath, "utf8");
+    if (!raw.trim()) return null;
     return JSON.parse(raw) as T;
   } catch {
     return null;
   }
 }
 
+/** Write via temp file + rename so the bridge never reads a half-written command. */
+function writeFileAtomic(filePath: string, text: string): void {
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, text, "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+function safeUnlink(filePath: string): void {
+  try {
+    fs.unlinkSync(filePath);
+  } catch {
+    /* already gone */
+  }
+}
+
 /**
- * Drops old result files so the bridge folder stays small.
- * Important: Do not delete stale `command-*.json` by age alone — a client may wait up to DEFAULT_RESULT_TIMEOUT_MS
- * for bridge processing; pruning must never remove pending command files mid-wait.
+ * Keeps the bridge folder small so the panel's polling stays cheap:
+ * - result files older than RESULT_RETENTION_MS
+ * - pending command files whose expiry passed (their client is gone)
+ * - non-pending command files older than STALE_COMMAND_MS
+ * - temp files older than STALE_TMP_MS
+ * Pending commands that are still within their expiry are never touched.
  */
-export function pruneStaleQueueFiles(
-  queueDir: string,
-  opts: { maxAgeMs: number }
-): void {
-  const now = Date.now();
+export function pruneStaleQueueFiles(queueDir: string, now = Date.now()): void {
+  let names: string[];
   try {
     if (!fs.existsSync(queueDir)) return;
-    const names = fs.readdirSync(queueDir);
-    for (const name of names) {
-      if (!name.startsWith("result-")) continue;
-      const full = path.join(queueDir, name);
-      try {
-        const stat = fs.statSync(full);
-        if (now - stat.mtimeMs > opts.maxAgeMs) {
-          fs.unlinkSync(full);
-        }
-      } catch {
-        /* ignore single file failures */
-      }
-    }
+    names = fs.readdirSync(queueDir);
   } catch {
-    /* ignore */
+    return;
+  }
+  for (const name of names) {
+    const full = path.join(queueDir, name);
+    try {
+      const age = now - fs.statSync(full).mtimeMs;
+      if (name.endsWith(".tmp")) {
+        if (age > STALE_TMP_MS) safeUnlink(full);
+      } else if (name.startsWith("result-") && name.endsWith(".json")) {
+        if (age > RESULT_RETENTION_MS) safeUnlink(full);
+      } else if (name.startsWith("command-") && name.endsWith(".json")) {
+        const env = tryReadJsonFile<Partial<BridgeCommandEnvelope>>(full);
+        if (!env) {
+          if (age > STALE_TMP_MS) safeUnlink(full);
+        } else if (env.status === "pending") {
+          const expires = typeof env.expiresAtMs === "number" ? env.expiresAtMs : undefined;
+          if (expires !== undefined ? now > expires + 60_000 : age > STALE_COMMAND_MS) safeUnlink(full);
+        } else if (age > STALE_COMMAND_MS) {
+          safeUnlink(full);
+        }
+      }
+    } catch {
+      /* ignore single file failures */
+    }
   }
 }
 
 export function enqueueCommand(
   command: string,
   args: Record<string, unknown> = {},
-  options?: { queueDir?: string }
-): { commandId: string; commandFile: string } {
+  options?: { queueDir?: string; timeoutMs?: number }
+): { commandId: string; commandFile: string; envelope: BridgeCommandEnvelope } {
   assertAllowedAnimateCommand(command);
   const queueDir = options?.queueDir ?? getBridgeQueueDir();
-  if (!fs.existsSync(queueDir)) {
-    fs.mkdirSync(queueDir, { recursive: true });
-  }
-  pruneStaleQueueFiles(queueDir, { maxAgeMs: DEFAULT_STALE_MS });
+  fs.mkdirSync(queueDir, { recursive: true });
+  pruneStaleQueueFiles(queueDir);
 
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_RESULT_TIMEOUT_MS;
+  const now = Date.now();
   const commandId = randomUUID();
   const envelope: BridgeCommandEnvelope = {
     protocolVersion: PROTOCOL_VERSION,
     commandId,
     command,
     args,
-    createdAt: new Date().toISOString(),
+    createdAt: new Date(now).toISOString(),
+    createdAtMs: now,
+    expiresAtMs: now + Math.max(1_000, timeoutMs - EXPIRY_MARGIN_MS),
     status: "pending"
   };
 
   const commandFile = commandFilePath(queueDir, commandId);
-  fs.writeFileSync(commandFile, JSON.stringify(envelope, null, 2), "utf8");
-  return { commandId, commandFile };
+  writeFileAtomic(commandFile, JSON.stringify(envelope, null, 2));
+  return { commandId, commandFile, envelope };
 }
 
-async function pollUntilResultReady(
+function errorEnvelope(
+  commandId: string,
+  command: string,
+  message: string,
+  detail?: unknown
+): BridgeResultEnvelope {
+  return {
+    protocolVersion: PROTOCOL_VERSION,
+    commandId,
+    command,
+    status: "error",
+    data: null,
+    error: detail === undefined ? { message } : { message, detail },
+    startedAt: null,
+    completedAt: new Date().toISOString()
+  };
+}
+
+/** Polls until result-{id}.json exists and parses as a result for this command, or the deadline passes. */
+async function pollForResult(
   resultPath: string,
-  deadlineMs: number,
+  commandId: string,
+  deadline: number,
   pollMs: number
-): Promise<boolean> {
-  const start = Date.now();
-  while (Date.now() - start < deadlineMs) {
-    if (fs.existsSync(resultPath)) {
-      try {
-        const stats = fs.statSync(resultPath);
-        if (stats.size > 0) return true;
-      } catch {
-        /* transient */
-      }
+): Promise<BridgeResultEnvelope | null> {
+  for (;;) {
+    const parsed = tryReadJsonFile<BridgeResultEnvelope>(resultPath);
+    // A file that is still being written fails to parse; keep polling instead of failing.
+    if (parsed && parsed.commandId === commandId && (parsed.status === "completed" || parsed.status === "error")) {
+      return parsed;
     }
+    if (Date.now() >= deadline) return null;
     await new Promise((r) => setTimeout(r, pollMs));
   }
-  return false;
 }
 
 /**
- * Writes command file and waits until result-{id}.json exists and is readable JSON matching commandId.
+ * Writes a command file and waits for the bridge's result.
+ * On timeout, a command that never started is withdrawn so it cannot run later by surprise.
  */
 export async function enqueueAndAwaitResult(
   command: string,
   args: Record<string, unknown>,
   opts?: { timeoutMs?: number; pollMs?: number; queueDir?: string }
 ): Promise<BridgeResultEnvelope> {
-  const {
-    timeoutMs = DEFAULT_RESULT_TIMEOUT_MS,
-    pollMs = 200,
-    queueDir: queueDirOpt
-  } = opts ?? {};
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_RESULT_TIMEOUT_MS;
+  const pollMs = opts?.pollMs ?? 150;
+  const queueDir = opts?.queueDir ?? getBridgeQueueDir();
 
-  assertAllowedAnimateCommand(command);
-  const queueDir = queueDirOpt ?? getBridgeQueueDir();
-  if (!fs.existsSync(queueDir)) {
-    fs.mkdirSync(queueDir, { recursive: true });
-  }
-  pruneStaleQueueFiles(queueDir, { maxAgeMs: DEFAULT_STALE_MS });
-
-  const commandId = randomUUID();
-  const envelope: BridgeCommandEnvelope = {
-    protocolVersion: PROTOCOL_VERSION,
-    commandId,
-    command,
-    args,
-    createdAt: new Date().toISOString(),
-    status: "pending"
-  };
-  const commandFile = commandFilePath(queueDir, commandId);
-  fs.writeFileSync(commandFile, JSON.stringify(envelope, null, 2), "utf8");
-
+  const { commandId, commandFile } = enqueueCommand(command, args, { queueDir, timeoutMs });
   const resultPath = resultFilePath(queueDir, commandId);
 
-  const ok = await pollUntilResultReady(resultPath, timeoutMs, pollMs);
-  if (!ok) {
-    return {
-      protocolVersion: PROTOCOL_VERSION,
-      commandId,
-      command,
-      status: "error",
-      data: null,
-      error: {
-        message: `Timed out after ${timeoutMs}ms waiting for bridge result.`,
-        detail: {
-          hint: `Open Window > Extensions > Adobe Animate MCP Bridge and ensure the panel is polling. Queue: ~/Documents/${ANIMATE_BRIDGE_DIR_NAME}/`,
-          queueDir,
-          resultPathExpected: resultPath
-        }
-      },
-      startedAt: null,
-      completedAt: new Date().toISOString()
-    };
+  const result = await pollForResult(resultPath, commandId, Date.now() + timeoutMs, pollMs);
+  if (result) {
+    safeUnlink(commandFile);
+    return result;
   }
 
-  const parsed = tryReadJsonFile<BridgeResultEnvelope>(resultPath);
-  if (!parsed || parsed.commandId !== commandId) {
-    return {
-      protocolVersion: PROTOCOL_VERSION,
-      commandId,
-      command,
-      status: "error",
-      data: null,
-      error: {
-        message: "Bridge result invalid or mismatched commandId.",
-        detail: parsed
-      },
-      startedAt: null,
-      completedAt: new Date().toISOString()
-    };
+  // Timed out. Withdraw the command if Animate never picked it up.
+  const env = tryReadJsonFile<BridgeCommandEnvelope>(commandFile);
+  let state: "not-started" | "running" | "unknown" = "unknown";
+  if (env?.status === "pending") {
+    safeUnlink(commandFile);
+    state = "not-started";
+  } else if (env?.status === "running") {
+    state = "running";
   }
 
-  return parsed;
+  // The bridge may have finished in the instant between the last poll and now.
+  const late = tryReadJsonFile<BridgeResultEnvelope>(resultPath);
+  if (late && late.commandId === commandId) return late;
+
+  const message =
+    state === "running"
+      ? `Animate is still running this command after ${Math.round(timeoutMs / 1000)}s. Call animate_get_results with this commandId later to read the outcome; do not resend it.`
+      : `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Animate. The command was withdrawn and will not run.`;
+  return errorEnvelope(commandId, command, message, {
+    commandId,
+    commandState: state,
+    hint: `Check animate_bridge_status. Animate must be open with Window > Extensions > Adobe Animate MCP Bridge visible, and no modal dialog open. Queue: ~/Documents/${ANIMATE_BRIDGE_DIR_NAME}/`,
+    queueDir
+  });
 }
 
 export function readBridgeStatusFromDisk(): BridgeHeartbeatState | null {
-  const queueDir = getBridgeQueueDir();
-  return tryReadJsonFile<BridgeHeartbeatState>(stateFilePath(queueDir));
+  return tryReadJsonFile<BridgeHeartbeatState>(stateFilePath(getBridgeQueueDir()));
 }
 
-/**
- * Interprets whether the panel looks healthy from state.json age.
- */
+/** Interprets whether the panel looks healthy from state.json age. */
 export function evaluateBridgeHealth(state: BridgeHeartbeatState | null): {
   healthy: boolean;
   reason?: string;
@@ -250,11 +277,10 @@ export function evaluateBridgeHealth(state: BridgeHeartbeatState | null): {
     return { healthy: false, reason: "state.json has invalid lastHeartbeatISO." };
   }
   const ageMs = Date.now() - t;
-  const maxMs = 45_000;
-  if (ageMs > maxMs) {
+  if (ageMs > HEARTBEAT_STALE_MS) {
     return {
       healthy: false,
-      reason: `Last heartbeat is stale (${Math.round(ageMs / 1000)}s ago; expected < ${maxMs / 1000}s).`,
+      reason: `Last heartbeat is stale (${Math.round(ageMs / 1000)}s ago; expected < ${HEARTBEAT_STALE_MS / 1000}s). The panel may be closed, Animate may be busy with a long export, or a dialog may be open in Animate.`,
       lastHeartbeatISO: state.lastHeartbeatISO
     };
   }
@@ -262,31 +288,29 @@ export function evaluateBridgeHealth(state: BridgeHeartbeatState | null): {
 }
 
 export function readResultFileById(commandId: string): BridgeResultEnvelope | null {
-  const queueDir = getBridgeQueueDir();
-  return tryReadJsonFile<BridgeResultEnvelope>(resultFilePath(queueDir, commandId));
+  return tryReadJsonFile<BridgeResultEnvelope>(resultFilePath(getBridgeQueueDir(), commandId));
 }
 
 export function readLatestResultFile(): { file: string; result: BridgeResultEnvelope } | null {
   const queueDir = getBridgeQueueDir();
   if (!fs.existsSync(queueDir)) return null;
-  const names = fs.readdirSync(queueDir).filter((n) => n.startsWith("result-") && n.endsWith(".json"));
-  if (names.length === 0) return null;
-  const withMtime = names
+  const candidates = fs
+    .readdirSync(queueDir)
+    .filter((n) => n.startsWith("result-") && n.endsWith(".json"))
     .map((n) => {
       const full = path.join(queueDir, n);
       try {
-        return { name: n, full, mtime: fs.statSync(full).mtimeMs };
+        return { full, mtime: fs.statSync(full).mtimeMs };
       } catch {
         return null;
       }
     })
-    .filter((x): x is { name: string; full: string; mtime: number } => x !== null)
+    .filter((x): x is { full: string; mtime: number } => x !== null)
     .sort((a, b) => b.mtime - a.mtime);
-  if (withMtime.length === 0) return null;
-  const top = withMtime[0]!;
+  const top = candidates[0];
+  if (!top) return null;
   const parsed = tryReadJsonFile<BridgeResultEnvelope>(top.full);
-  if (!parsed) return null;
-  return { file: top.full, result: parsed };
+  return parsed ? { file: top.full, result: parsed } : null;
 }
 
 export function readBridgeLogTail(maxBytes = 16_384): string | null {
@@ -294,8 +318,7 @@ export function readBridgeLogTail(maxBytes = 16_384): string | null {
   if (!fs.existsSync(p)) return null;
   try {
     const buf = fs.readFileSync(p);
-    if (buf.length <= maxBytes) return buf.toString("utf8");
-    return buf.subarray(buf.length - maxBytes).toString("utf8");
+    return (buf.length <= maxBytes ? buf : buf.subarray(buf.length - maxBytes)).toString("utf8");
   } catch {
     return null;
   }

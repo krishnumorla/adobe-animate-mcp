@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
 import {
+  enqueueAndAwaitResult,
   enqueueCommand,
   evaluateBridgeHealth,
   pruneStaleQueueFiles,
@@ -40,19 +41,81 @@ describe("bridge protocol", () => {
     assert.equal(env.command, "animate_bridge_status");
   });
 
-  it("pruneStaleQueueFiles removes old result files only", () => {
-    const oldResult = path.join(tmpDir, "result-old.json");
-    fs.writeFileSync(oldResult, "{}", "utf8");
-    const stamp = Date.now() - 120_000;
-    fs.utimesSync(oldResult, new Date(stamp), new Date(stamp));
+  it("pruneStaleQueueFiles keeps fresh files and live pending commands", () => {
+    const now = Date.now();
+    const ago = (ms: number) => new Date(now - ms);
+    const write = (name: string, body: unknown, ageMs: number) => {
+      const p = path.join(tmpDir, name);
+      fs.writeFileSync(p, typeof body === "string" ? body : JSON.stringify(body), "utf8");
+      fs.utimesSync(p, ago(ageMs), ago(ageMs));
+      return p;
+    };
+    const oldResult = write("result-old.json", {}, 20 * 60_000);
+    const freshResult = write("result-fresh.json", {}, 60_000);
+    const livePending = write("command-live.json", { status: "pending", expiresAtMs: now + 60_000 }, 30 * 60_000);
+    const orphanPending = write("command-orphan.json", { status: "pending", expiresAtMs: now - 5 * 60_000 }, 6 * 60_000);
+    const oldRunning = write("command-old-running.json", { status: "running" }, 2 * 60 * 60_000);
+    const oldTmp = write("command-x.json.123.tmp", "{", 20 * 60_000);
 
-    const commandPath = path.join(tmpDir, "command-stale-not-deleted-by-age.json");
-    fs.writeFileSync(commandPath, "{}", "utf8");
-    fs.utimesSync(commandPath, new Date(stamp), new Date(stamp));
+    pruneStaleQueueFiles(tmpDir, now);
 
-    pruneStaleQueueFiles(tmpDir, { maxAgeMs: 60_000 });
     assert.equal(fs.existsSync(oldResult), false);
-    assert.equal(fs.existsSync(commandPath), true);
+    assert.equal(fs.existsSync(freshResult), true);
+    assert.equal(fs.existsSync(livePending), true, "pending command inside its expiry must survive");
+    assert.equal(fs.existsSync(orphanPending), false);
+    assert.equal(fs.existsSync(oldRunning), false);
+    assert.equal(fs.existsSync(oldTmp), false);
+  });
+
+  it("enqueueCommand sets createdAtMs/expiresAtMs before the client deadline and leaves no temp file", () => {
+    const before = Date.now();
+    const { envelope } = enqueueCommand("animate_list_layers", {}, { queueDir: tmpDir, timeoutMs: 10_000 });
+    assert.ok(envelope.createdAtMs >= before);
+    assert.ok(envelope.expiresAtMs > envelope.createdAtMs);
+    assert.ok(envelope.expiresAtMs < envelope.createdAtMs + 10_000);
+    assert.deepEqual(
+      fs.readdirSync(tmpDir).filter((n) => n.endsWith(".tmp")),
+      []
+    );
+  });
+
+  it("enqueueAndAwaitResult withdraws a command that never started", async () => {
+    const r = await enqueueAndAwaitResult("animate_list_layers", {}, { queueDir: tmpDir, timeoutMs: 400, pollMs: 50 });
+    assert.equal(r.status, "error");
+    assert.match(String(r.error?.message), /withdrawn and will not run/);
+    assert.deepEqual(fs.readdirSync(tmpDir).filter((n) => n.startsWith("command-")), []);
+  });
+
+  it("enqueueAndAwaitResult keeps polling past a half-written result", async () => {
+    const pending = enqueueAndAwaitResult("animate_list_layers", {}, { queueDir: tmpDir, timeoutMs: 3_000, pollMs: 30 });
+    await new Promise((r) => setTimeout(r, 60));
+    const cmd = fs.readdirSync(tmpDir).find((n) => n.startsWith("command-"))!;
+    const id = cmd.slice("command-".length, -".json".length);
+    const resultPath = path.join(tmpDir, `result-${id}.json`);
+    fs.writeFileSync(resultPath, '{"protocolVersion":1,"commandId":"' + id, "utf8"); // truncated
+    await new Promise((r) => setTimeout(r, 120));
+    fs.writeFileSync(
+      resultPath,
+      JSON.stringify({ protocolVersion: 1, commandId: id, command: "animate_list_layers", status: "completed", data: { ok: 1 }, error: null, startedAt: null, completedAt: new Date().toISOString() }),
+      "utf8"
+    );
+    const r = await pending;
+    assert.equal(r.status, "completed");
+    assert.equal(fs.existsSync(path.join(tmpDir, cmd)), false, "command file removed after result");
+  });
+
+  it("enqueueAndAwaitResult reports a still-running command without withdrawing it", async () => {
+    const pending = enqueueAndAwaitResult("animate_publish_document", {}, { queueDir: tmpDir, timeoutMs: 500, pollMs: 30 });
+    await new Promise((r) => setTimeout(r, 60));
+    const cmd = fs.readdirSync(tmpDir).find((n) => n.startsWith("command-"))!;
+    const p = path.join(tmpDir, cmd);
+    const env = JSON.parse(fs.readFileSync(p, "utf8"));
+    env.status = "running";
+    fs.writeFileSync(p, JSON.stringify(env), "utf8");
+    const r = await pending;
+    assert.equal(r.status, "error");
+    assert.match(String(r.error?.message), /still running/);
+    assert.equal(fs.existsSync(p), true);
   });
 
   it("evaluateBridgeHealth accepts a recent ISO-8601 lastHeartbeatISO", () => {

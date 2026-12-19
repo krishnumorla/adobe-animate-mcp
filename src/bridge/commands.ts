@@ -58,13 +58,13 @@ export const ANIMATE_BRIDGE_COMMAND_IDS = [
   "animate_delete_selection",
   "animate_list_frame_elements",
   "animate_get_element_properties",
-  /** Safe named modules under host/commands/named/*.jsfl */
+  /** Bundled named checks implemented in host/bridge.jsfl */
   "animate_run_named_script"
 ] as const;
 
 export type AnimateBridgeCommandId = (typeof ANIMATE_BRIDGE_COMMAND_IDS)[number];
 
-/** Node-side allowlist lookup. JSFL repeats the same set. */
+/** Node-side allowlist lookup. bridge.jsfl routes the same names and rejects anything else. */
 export const ANIMATE_BRIDGE_COMMAND_SET: ReadonlySet<string> = new Set<string>(
   ANIMATE_BRIDGE_COMMAND_IDS as unknown as string[]
 );
@@ -75,7 +75,7 @@ export function assertAllowedAnimateCommand(command: string): asserts command is
   }
 }
 
-/** Safe named-command scripts bundled under extension host/commands/named/*.jsfl */
+/** Named checks implemented in bridge.jsfl (cmdNamedScript). */
 export const ANIMATE_ALLOWED_NAMED_SCRIPTS = [
   "heartbeat_smoke_test"
 ] as const;

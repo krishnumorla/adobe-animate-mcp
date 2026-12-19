@@ -4,7 +4,9 @@ import * as fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 
-const EXTENSION_FOLDER_NAME = "com.adobe.animatemcp.bridge";
+const EXTENSION_FOLDER_NAME = "com.krishnumorla.animatemcp.bridge";
+/** Folder name used by earlier versions; removed on install so two bridge panels never poll the same queue. */
+const LEGACY_FOLDER_NAMES = ["com.adobe.animatemcp.bridge"];
 const SOURCE_RELATIVE = path.join("build", "extension", EXTENSION_FOLDER_NAME);
 
 const __filename = fileURLToPath(import.meta.url);
@@ -58,6 +60,13 @@ if (!fs.existsSync(sourceDir)) {
 }
 
 try {
+  for (const legacy of LEGACY_FOLDER_NAMES) {
+    const legacyDir = path.join(getCepExtensionsDir(), legacy);
+    if (fs.existsSync(legacyDir)) {
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+      console.log(`Removed old extension folder: ${legacyDir}`);
+    }
+  }
   if (fs.existsSync(destDir)) {
     fs.rmSync(destDir, { recursive: true, force: true });
   }
