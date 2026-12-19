@@ -7,7 +7,7 @@ import { registerLibraryTools } from "../tools/libraryTools.js";
 import { registerStageTools } from "../tools/stageTools.js";
 import { registerTimelineTools } from "../tools/timelineTools.js";
 
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.1.0";
 
 /** Creates the Adobe Animate MCP server instance (stdio transport applied in index.ts). */
 export function createAnimateMcpServer(): McpServer {
@@ -27,10 +27,7 @@ export function createAnimateMcpServer(): McpServer {
     "animate://active-document",
     async () => {
       const result = await enqueueAndAwaitResult("animate_get_document_info", {});
-      const textPayload =
-        result.status === "completed"
-          ? { protocolVersion: PROTOCOL_VERSION, result }
-          : { protocolVersion: PROTOCOL_VERSION, result };
+      const textPayload = { protocolVersion: PROTOCOL_VERSION, result };
       return {
         contents: [
           {
@@ -68,7 +65,7 @@ export function createAnimateMcpServer(): McpServer {
           role: "user",
           content: {
             type: "text",
-            text: "Prepare and run animate_export_document with an explicit disk path suitable for previews (PNG or SVG)."
+            text: "Export a PNG preview of the active Animate document's current frame with animate_export_frame_snapshot, using an absolute output path, and tell me where it was written."
           }
         }
       ]
@@ -77,7 +74,7 @@ export function createAnimateMcpServer(): McpServer {
 
   server.prompt(
     "create-motion-tween",
-    "Create a motion tween on the selection in Animate",
+    "Create a motion tween on a symbol in Animate",
     () => ({
       messages: [
         {

@@ -3,8 +3,16 @@
 (function () {
   "use strict";
 
-  var POLL_MS = 500;
+  /** How often the scheduler checks whether it may start the next JSFL call. */
+  var TICK_MS = 250;
+  /** Minimum gap between queue polls while idle. */
+  var POLL_MS = 400;
   var HEARTBEAT_MS = 5000;
+  /**
+   * If Animate never answers an evalScript call (should not happen), stop waiting after this long so
+   * the bridge recovers. Longer than the longest MCP timeout (10 min) so a real long export is never doubled up.
+   */
+  var STUCK_CALL_MS = 15 * 60 * 1000;
   /** Set true only if fl.runScript(fileUri, ...) still fails after the file:// fix (see README). */
   var LOAD_INLINE_JSFL = false;
 
@@ -12,6 +20,7 @@
   var TASK_REFRESH_MS = 600;
   var MAX_TASK_ROWS = 40;
 
+  var resultCache = {};
   var bridgeInlineSourceCache = null;
   var bridgePlatformPathCache = null;
   var bridgeQueueRootPlatform = "";
@@ -156,48 +165,53 @@
       return;
     }
 
-    var cmdNames = names.filter(function (n) {
-      return n.indexOf("command-") === 0 && n.lastIndexOf(".json") === n.length - 5;
-    });
-
+    // Pending/running commands come from command files; finished ones from result files
+    // (the bridge deletes a command file once its result is written).
     var tasks = [];
-    for (var i = 0; i < cmdNames.length; i++) {
-      var text = cepReadFileText(pathJoin(bridgeQueueRootPlatform, cmdNames[i]));
-      if (!text) {
-        continue;
+    var seen = {};
+    for (var i = 0; i < names.length; i++) {
+      var n = names[i];
+      if (n.lastIndexOf(".json") !== n.length - 5) continue;
+      if (n.indexOf("command-") === 0) {
+        var text = cepReadFileText(pathJoin(bridgeQueueRootPlatform, n));
+        if (!text) continue;
+        try {
+          var env = JSON.parse(text);
+          if (!env || !env.commandId || !env.command) continue;
+          var st = env.status === "running" ? "running" : env.status === "pending" ? "pending" : null;
+          if (!st) continue;
+          seen[env.commandId] = true;
+          tasks.push({ commandId: env.commandId, command: env.command, status: st, createdAt: env.createdAt || "" });
+        } catch (eJ) {}
       }
-      try {
-        var env = JSON.parse(text);
-        if (!env || !env.commandId || !env.command) {
-          continue;
+    }
+    for (var r = 0; r < names.length; r++) {
+      var rn = names[r];
+      if (rn.indexOf("result-") !== 0 || rn.lastIndexOf(".json") !== rn.length - 5) continue;
+      var res = resultCache[rn];
+      if (!res) {
+        var rt = cepReadFileText(pathJoin(bridgeQueueRootPlatform, rn));
+        if (!rt) continue;
+        try {
+          res = JSON.parse(rt);
+        } catch (eR) {
+          continue; // still being written
         }
-        var rawSt = env.status || "pending";
-        var stNorm =
-          rawSt === "pending" ||
-          rawSt === "running" ||
-          rawSt === "completed" ||
-          rawSt === "error"
-            ? rawSt
-            : "pending";
-        var row = {
-          commandId: env.commandId,
-          command: env.command,
-          status: stNorm,
-          createdAt: env.createdAt || ""
-        };
-        if (row.status === "error" && hasFile(names, "result-" + row.commandId + ".json")) {
-          var rt = cepReadFileText(pathJoin(bridgeQueueRootPlatform, "result-" + row.commandId + ".json"));
-          if (rt) {
-            try {
-              var res = JSON.parse(rt);
-              if (res && res.error && res.error.message) {
-                row.detail = String(res.error.message);
-              }
-            } catch (eR) {}
-          }
-        }
-        tasks.push(row);
-      } catch (eJ) {}
+        if (!res || !res.commandId) continue;
+        resultCache[rn] = res;
+      }
+      if (seen[res.commandId]) continue;
+      tasks.push({
+        commandId: res.commandId,
+        command: res.command,
+        status: res.status === "completed" ? "completed" : "error",
+        createdAt: res.completedAt || "",
+        detail: res.error && res.error.message ? String(res.error.message) : ""
+      });
+    }
+    // Forget cached results whose files were pruned.
+    for (var key in resultCache) {
+      if (resultCache.hasOwnProperty(key) && !hasFile(names, key)) delete resultCache[key];
     }
 
     tasks.sort(function (a, b) {
@@ -315,7 +329,7 @@
     });
   }
 
-  function runJsflFunction(bridgeFileUri, fnName, panelCtxJson) {
+  function runJsflFunction(bridgeFileUri, fnName, panelCtxJson, onDone) {
     var third = panelCtxJson ? "," + JSON.stringify(panelCtxJson) : "";
     var cmd =
       "fl.runScript(" +
@@ -332,6 +346,7 @@
       if (res === EVAL_SCRIPT_ERR) {
         lastExtendScriptError = "[" + formatTime() + "] " + fnName + ": " + EVAL_SCRIPT_ERR + " — see logs.txt";
       }
+      if (onDone) onDone(res);
     });
   }
 
@@ -366,6 +381,7 @@
     }
     ensureInlineSource(platformPath, function (err, src) {
       if (err || !src) {
+        lastExtendScriptError = "[" + formatTime() + "] inline load failed: " + (err && err.message ? err.message : "empty");
         if (onDone) onDone(err);
         return;
       }
@@ -386,16 +402,18 @@
         if (res === EVAL_SCRIPT_ERR) {
           lastExtendScriptError = "[" + formatTime() + "] inline-" + fnName + ": " + EVAL_SCRIPT_ERR;
         }
-        if (onDone) onDone(null);
+        if (onDone) onDone(null, res);
       });
     });
   }
 
-  function dispatchJsfl(bridgeFileUri, platformPath, fnName, panelCtxJson) {
+  function dispatchJsfl(bridgeFileUri, platformPath, fnName, panelCtxJson, onDone) {
     if (LOAD_INLINE_JSFL) {
-      runJsflInline(fnName, panelCtxJson === undefined ? null : panelCtxJson, null);
+      runJsflInline(fnName, panelCtxJson === undefined ? null : panelCtxJson, function (_err, res) {
+        if (onDone) onDone(res);
+      });
     } else {
-      runJsflFunction(bridgeFileUri, fnName, panelCtxJson);
+      runJsflFunction(bridgeFileUri, fnName, panelCtxJson, onDone);
     }
   }
 
@@ -438,15 +456,49 @@
     renderTaskBoard();
     setInterval(renderTaskBoard, TASK_REFRESH_MS);
 
-    setInterval(function () {
-      dispatchJsfl(bridgeUri, bridgePlatform, "pollOnePendingCommand", ctxJson);
-    }, POLL_MS);
+    // Exactly one JSFL call in flight at a time. evalScript is asynchronous: firing on a fixed timer
+    // while a long command (export, publish) runs would queue hundreds of calls inside Animate and
+    // freeze it. Instead, the next call starts only after the previous one has answered.
+    var busySince = 0;
+    var lastHeartbeat = 0;
+    var lastPoll = 0;
+    var pollAgainNow = false;
 
-    setInterval(function () {
-      dispatchJsfl(bridgeUri, bridgePlatform, "heartbeat", ctxJson);
-    }, HEARTBEAT_MS);
+    function tick() {
+      var now = Date.now();
+      if (busySince) {
+        if (now - busySince < STUCK_CALL_MS) return;
+        lastExtendScriptError = "[" + formatTime() + "] JSFL call did not answer for 15 min; resuming polling.";
+        busySince = 0;
+      }
+      var fnName;
+      if (now - lastHeartbeat >= HEARTBEAT_MS) {
+        fnName = "heartbeat";
+        lastHeartbeat = now;
+      } else if (pollAgainNow || now - lastPoll >= POLL_MS) {
+        fnName = "pollOnePendingCommand";
+        lastPoll = now;
+        pollAgainNow = false;
+      } else {
+        return;
+      }
+      busySince = now;
+      try {
+        dispatchJsfl(bridgeUri, bridgePlatform, fnName, ctxJson, function (res) {
+          busySince = 0;
+          // A command just ran: check for the next one right away instead of waiting.
+          if (fnName === "pollOnePendingCommand" && res && /^[0-9a-f-]{36}$/i.test(String(res))) {
+            pollAgainNow = true;
+          }
+        });
+      } catch (eDispatch) {
+        busySince = 0;
+        lastExtendScriptError = "[" + formatTime() + "] dispatch: " + (eDispatch && eDispatch.message ? eDispatch.message : eDispatch);
+      }
+    }
 
-    dispatchJsfl(bridgeUri, bridgePlatform, "heartbeat", ctxJson);
+    setInterval(tick, TICK_MS);
+    tick();
   }
 
   window.onerror = function (_msg, url, line, col, err) {

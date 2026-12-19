@@ -1,4 +1,4 @@
-// Copies hidden src/cep/.debug into build/extension/com.adobe.animatemcp.bridge/.debug (copyfiles skips dotfiles oddly).
+// Copies hidden src/cep/.debug into build/extension/com.krishnumorla.animatemcp.bridge/.debug (copyfiles skips dotfiles oddly).
 import * as fs from "fs";
 import * as path from "path";
 import { fileURLToPath } from "url";
@@ -6,7 +6,7 @@ import { fileURLToPath } from "url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(__dirname, "..");
 const src = path.join(root, "src", "cep", ".debug");
-const destDir = path.join(root, "build", "extension", "com.adobe.animatemcp.bridge");
+const destDir = path.join(root, "build", "extension", "com.krishnumorla.animatemcp.bridge");
 const dest = path.join(destDir, ".debug");
 
 if (!fs.existsSync(src)) {

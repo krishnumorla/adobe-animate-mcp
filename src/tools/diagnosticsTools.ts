@@ -5,7 +5,6 @@ import { z } from "zod";
 
 import { ANIMATE_ALLOWED_NAMED_SCRIPTS } from "../bridge/commands.js";
 import {
-  enqueueAndAwaitResult,
   evaluateBridgeHealth,
   readBridgeLogTail,
   readBridgeStatusFromDisk,
@@ -13,137 +12,129 @@ import {
   readResultFileById
 } from "../bridge/protocol.js";
 import { getBridgeQueueDir } from "../bridge/paths.js";
+import { jsonText, registerBridgeTool, registerTool } from "./toolUtils.js";
 
 const HELP_TEXT = `# Adobe Animate MCP
 
 ## Requirements
 - Adobe Animate 2020+ with CEP extensions enabled
 - Node.js 18+
-- This MCP server (stdio) and the CEP panel **Adobe Animate MCP Bridge** open in Animate
+- The **Adobe Animate MCP Bridge** panel open in Animate (Window > Extensions)
 
-## Setup
-1. npm install and npm run build
-2. npm run install-extension — copies extension to user CEP folder
-3. Enable PlayerDebugMode for unsigned extensions during development — see README
-4. Restart Animate, then Window > Extensions > Adobe Animate MCP Bridge
-
-## Bridge queue
-Commands are JSON files under ~/Documents/animate-mcp-bridge/:
-- command-<uuid>.json — written by Node, consumed by panel
-- result-<uuid>.json — written by JSFL, read by Node
-- state.json — heartbeat from panel + Animate via JSFL
-- logs.txt — append-only diagnostics
+## How calls run
+Each tool call becomes a command file in ~/Documents/animate-mcp-bridge/. The panel runs one command at a time inside Animate and writes a result file.
+- Tool failures come back with isError and a message saying what to fix. Nothing is silently ignored.
+- No tool opens a dialog in Animate. Save/close/export use explicit paths and modes instead.
+- If a call times out before Animate starts it, the command is withdrawn and will not run later.
+- Export and publish may take up to 10 minutes.
 
 ## Indexing conventions
-Public MCP arguments use 1-based scene indices and 1-based frame numbers when documented; JSFL uses 0-based frame indices internally.
+- sceneIndex, layerIndex, frameNumber, startFrameNumber, endFrameNumber, newLayerIndex: **1-based**, as shown in Animate's UI (top layer = 1).
+- elementIndex: **0-based** position in the frame's element list from animate_list_frame_elements.
+- Element and drawing tools default to layer 1 when no layer is given. Destructive layer tools (rename, delete, clear frames, layer properties) require layerIndex or layerName.
 
-## Tool families
-Diagnostics, Documents, Scenes, Layers, Frames, Library, Stage — including geometry reads (\`animate_list_frame_elements\`, \`animate_get_element_properties\`) and frame snapshots (\`animate_export_frame_snapshot\`). See README for full list.
+## Typical workflows
+- Inspect: animate_get_document_info > animate_list_layers > animate_list_frames > animate_list_frame_elements
+- Animate an object: draw/place it > animate_select_elements > animate_create_symbol_from_selection > animate_insert_frame to extend the layer > animate_insert_keyframe at the end frame > animate_set_element_properties on the end keyframe > animate_create_classic_tween
+- Verify visually: animate_export_frame_snapshot (PNG) at any frame
 `;
 
 function queueSnapshot(queueDir: string): {
   commandFiles: number;
   pendingCommands: number;
+  runningCommands: number;
   resultFiles: number;
 } {
+  const snap = { commandFiles: 0, pendingCommands: 0, runningCommands: 0, resultFiles: 0 };
   try {
-    if (!fs.existsSync(queueDir)) {
-      return { commandFiles: 0, pendingCommands: 0, resultFiles: 0 };
-    }
-    let commandFiles = 0;
-    let pendingCommands = 0;
-    let resultFiles = 0;
+    if (!fs.existsSync(queueDir)) return snap;
     for (const name of fs.readdirSync(queueDir)) {
       if (!name.endsWith(".json")) continue;
       if (name.startsWith("command-")) {
-        commandFiles += 1;
+        snap.commandFiles += 1;
         try {
-          const raw = fs.readFileSync(path.join(queueDir, name), "utf8");
-          const parsed = JSON.parse(raw) as { status?: string };
-          if (parsed.status === "pending") pendingCommands += 1;
+          const parsed = JSON.parse(fs.readFileSync(path.join(queueDir, name), "utf8")) as { status?: string };
+          if (parsed.status === "pending") snap.pendingCommands += 1;
+          if (parsed.status === "running") snap.runningCommands += 1;
         } catch {
           /* ignore malformed */
         }
       } else if (name.startsWith("result-")) {
-        resultFiles += 1;
+        snap.resultFiles += 1;
       }
     }
-    return { commandFiles, pendingCommands, resultFiles };
   } catch {
-    return { commandFiles: 0, pendingCommands: 0, resultFiles: 0 };
+    /* ignore */
   }
-}
-
-function textResult(obj: unknown): { content: [{ type: "text"; text: string }] } {
-  return {
-    content: [{ type: "text", text: typeof obj === "string" ? obj : JSON.stringify(obj, null, 2) }]
-  };
+  return snap;
 }
 
 export function registerDiagnosticsTools(server: McpServer): void {
-  server.tool(
+  registerTool(
+    server,
     "animate_bridge_status",
-    "Report whether the Animate CEP bridge panel is healthy (reads ~/Documents/animate-mcp-bridge/state.json).",
-    {},
+    {
+      description:
+        "Check whether the Animate bridge panel is alive (heartbeat age), how many commands are queued or running, and the recent bridge log. Call this first if other tools time out.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
     async () => {
       const state = readBridgeStatusFromDisk();
-      const queueDirRes = getBridgeQueueDir();
-      const snap = queueSnapshot(queueDirRes);
+      const queueDir = getBridgeQueueDir();
       const health = evaluateBridgeHealth(state);
-      return textResult({
+      return jsonText({
         healthy: health.healthy,
         reason: health.reason,
         lastHeartbeatISO: health.lastHeartbeatISO ?? state?.lastHeartbeatISO,
         state,
-        queueDir: queueDirRes,
-        queueHint: "~/Documents/animate-mcp-bridge/",
-        queueSnapshot: snap,
+        queueDir,
+        queueSnapshot: queueSnapshot(queueDir),
         logTail: readBridgeLogTail(6000)
       });
     }
   );
 
-  server.tool(
+  registerTool(
+    server,
     "animate_get_help",
-    "Markdown help for Adobe Animate MCP: requirements, setup, tool families, and indexing rules.",
-    {},
-    async () => textResult(HELP_TEXT)
+    {
+      description: "How this MCP works: requirements, indexing rules (1-based frames/layers/scenes) and typical workflows.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async () => jsonText(HELP_TEXT)
   );
 
-  server.tool(
+  registerTool(
+    server,
     "animate_get_results",
-    "Read a bridge result JSON file by commandId, or the latest result if commandId is omitted.",
-    z
-      .object({
-        commandId: z.string().uuid().optional().describe("Optional UUID of a prior command file result-*.json")
-      })
-      .shape,
-    async ({ commandId }) => {
+    {
+      description:
+        "Read a bridge result by commandId (e.g. after a timeout said the command was still running), or the latest result. Results are kept for 15 minutes.",
+      inputSchema: {
+        commandId: z.string().uuid().optional().describe("commandId from an earlier tool response")
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false }
+    },
+    async ({ commandId }: { commandId?: string }) => {
       if (commandId) {
         const r = readResultFileById(commandId);
-        if (!r) return textResult({ error: "Result not found.", commandId });
-        return textResult(r);
+        if (!r) return jsonText({ error: "No result yet (still running, never ran, or older than 15 minutes).", commandId }, true);
+        return jsonText(r, r.status !== "completed");
       }
       const latest = readLatestResultFile();
-      if (!latest) return textResult({ message: "No result files found in the bridge queue directory." });
-      return textResult({ file: latest.file, result: latest.result });
+      if (!latest) return jsonText({ message: "No result files found in the bridge queue directory." });
+      return jsonText({ file: latest.file, result: latest.result });
     }
   );
 
-  server.tool(
-    "animate_run_named_script",
-    "Run a bundled allowlisted JSFL file from the extension host/commands/named folder (safe path).",
-    z
-      .object({
-        scriptName: z.enum(
-          ANIMATE_ALLOWED_NAMED_SCRIPTS as unknown as [string, ...string[]]
-        ),
-        args: z.record(z.string(), z.unknown()).optional()
-      })
-      .shape,
-    async ({ scriptName, args = {} }) => {
-      const r = await enqueueAndAwaitResult("animate_run_named_script", { scriptName, args });
-      return textResult(r);
+  registerBridgeTool(server, "animate_run_named_script", {
+    kind: "read",
+    description:
+      "Run a bundled named check inside Animate. Currently only heartbeat_smoke_test, which reports the Animate version and open document count end to end.",
+    inputSchema: {
+      scriptName: z.enum(ANIMATE_ALLOWED_NAMED_SCRIPTS)
     }
-  );
+  });
 }
